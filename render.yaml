@@ -1,0 +1,52 @@
+services:
+  - type: web
+    name: jj-taskflow
+    runtime: docker
+    plan: free
+    region: singapore
+    branch: test
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/v2/info
+    autoDeploy: true
+    envVars:
+      - key: PORT
+        value: "3456"
+      - key: VIKUNJA_SERVICE_INTERFACE
+        value: ":3456"
+      - key: VIKUNJA_SERVICE_PUBLICURL
+        value: https://jj-taskflow.onrender.com
+      - key: VIKUNJA_SERVICE_ENABLEREGISTRATION
+        value: "true"
+      - key: VIKUNJA_SERVICE_JWTSECRET
+        generateValue: true
+      - key: VIKUNJA_FILES_BASEPATH
+        value: /tmp/jj-taskflow-files
+      - key: VIKUNJA_DATABASE_TYPE
+        value: postgres
+      - key: VIKUNJA_DATABASE_SSLMODE
+        value: require
+      - key: VIKUNJA_DATABASE_HOST
+        fromDatabase:
+          name: jj-taskflow-db
+          property: host
+      - key: VIKUNJA_DATABASE_DATABASE
+        fromDatabase:
+          name: jj-taskflow-db
+          property: database
+      - key: VIKUNJA_DATABASE_USER
+        fromDatabase:
+          name: jj-taskflow-db
+          property: user
+      - key: VIKUNJA_DATABASE_PASSWORD
+        fromDatabase:
+          name: jj-taskflow-db
+          property: password
+
+databases:
+  - name: jj-taskflow-db
+    databaseName: jj_taskflow_db
+    user: jj_taskflow_db_user
+    plan: free
+    region: singapore
+    postgresMajorVersion: "18"
