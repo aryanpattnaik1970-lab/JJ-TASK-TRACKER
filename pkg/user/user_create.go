@@ -84,6 +84,17 @@ func CreateUser(s *xorm.Session, user *User, options ...CreateUserOptions) (newU
 		user.Language = config.DefaultSettingsLanguage.GetString()
 	}
 
+	// JJ TaskFlow: automatically make the very first registered user Owner / Admin
+	// when no admin exists yet (prevents lockout on fresh deployments like Render).
+	if user.Role == "" {
+		adminCount, cErr := s.Where("LOWER(role) = ? AND (bot_owner_id IS NULL OR bot_owner_id = 0)", RoleAdmin).Count(&User{})
+		if cErr == nil && adminCount == 0 {
+			user.Role = RoleAdmin
+		} else {
+			user.Role = RoleStaff
+		}
+	}
+
 	// Insert it
 	_, err = s.Insert(user)
 	if err != nil {
