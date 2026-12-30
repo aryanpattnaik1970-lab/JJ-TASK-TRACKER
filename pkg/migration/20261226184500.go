@@ -6,6 +6,7 @@ import (
 
 	"src.techknowlogick.com/xormigrate"
 	"xorm.io/xorm"
+	"xorm.io/xorm/schemas"
 )
 
 func execIgnoreDuplicateColumn(tx *xorm.Engine, query string) error {
@@ -31,8 +32,12 @@ func addWorkflowAndHierarchyColumns(tx *xorm.Engine) error {
 		}
 	}
 
-	// Keep existing done tasks marked completed in workflow_status.
-	if _, err := tx.Exec("UPDATE tasks SET workflow_status = 'completed' WHERE done = 1 AND workflow_status = 'pending'"); err != nil {
+	// Keep existing done tasks marked completed in workflow_status (Postgres uses boolean, SQLite uses 1).
+	doneExpr := "1"
+	if tx.Dialect().URI().DBType == schemas.POSTGRES {
+		doneExpr = "true"
+	}
+	if _, err := tx.Exec("UPDATE tasks SET workflow_status = 'completed' WHERE done = " + doneExpr + " AND workflow_status = 'pending'"); err != nil {
 		return err
 	}
 

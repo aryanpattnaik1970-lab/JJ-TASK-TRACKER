@@ -4,12 +4,17 @@ package migration
 import (
 	"src.techknowlogick.com/xormigrate"
 	"xorm.io/xorm"
+	"xorm.io/xorm/schemas"
 )
 
 func createLeaveRequestsTable(tx *xorm.Engine) error {
+	idCol := "id INTEGER PRIMARY KEY AUTOINCREMENT"
+	if tx.Dialect().URI().DBType == schemas.POSTGRES {
+		idCol = "id BIGSERIAL PRIMARY KEY"
+	}
 	query := `
 CREATE TABLE IF NOT EXISTS leave_requests (
-	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	` + idCol + `,
 	user_id BIGINT NOT NULL,
 	leave_type VARCHAR(32) NOT NULL DEFAULT 'casual',
 	from_date VARCHAR(10) NOT NULL,

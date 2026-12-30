@@ -219,7 +219,7 @@ func cell(row []string, idx int) string {
 
 func loadExistingProjectNames(s *xorm.Session) (map[string]string, []string, error) {
 	var projects []*models.Project
-	if err := s.Where("is_archived = 0").OrderBy("id").Find(&projects); err != nil {
+	if err := s.Where("is_archived = ?", false).OrderBy("id").Find(&projects); err != nil {
 		return nil, nil, err
 	}
 	byKey := make(map[string]string)
