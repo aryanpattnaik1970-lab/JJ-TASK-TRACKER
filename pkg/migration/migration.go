@@ -83,6 +83,15 @@ func Migrate(x *xorm.Engine) {
 	if err != nil {
 		log.Fatalf("Migration failed: %v", err)
 	}
+	// JJ TaskFlow: initSchema() skips custom tables not listed in schemaBeans() on
+	// brand-new databases (like Render Postgres), so always ensure leave_requests
+	// exists and at least one Owner/Admin account exists on startup.
+	if err := createLeaveRequestsTable(x); err != nil {
+		log.Fatalf("Failed ensuring leave_requests table: %v", err)
+	}
+	if err := ensureFirstUserIsAdmin(x); err != nil {
+		log.Fatalf("Failed ensuring initial admin user: %v", err)
+	}
 	log.Info("Ran all migrations successfully.")
 }
 
