@@ -4,6 +4,7 @@ package apiv2
 import (
 	"context"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -14,6 +15,8 @@ import (
 )
 
 const (
+	monthlyLeaveQuota = 2.0
+
 	leaveStatusPending  = "pending"
 	leaveStatusApproved = "approved"
 	leaveStatusRejected = "rejected"
@@ -59,18 +62,46 @@ type leaveRequestDTO struct {
 	ReviewNote     string  `json:"review_note,omitempty"`
 	ReviewedAt     int64   `json:"reviewed_at,omitempty"`
 	CreatedAt      int64   `json:"created_at"`
+	OverLimit      bool    `json:"over_limit"`
 	CanDecide      bool    `json:"can_decide"`
 	CanCancel      bool    `json:"can_cancel"`
 }
 
+type leaveTodayDTO struct {
+	UserID    int64  `json:"user_id"`
+	UserName  string `json:"user_name"`
+	UserRole  string `json:"user_role"`
+	LeaveType string `json:"leave_type"`
+	FromDate  string `json:"from_date"`
+	ToDate    string `json:"to_date"`
+}
+
+type staffLeaveBalanceDTO struct {
+	UserID       int64   `json:"user_id"`
+	UserName     string  `json:"user_name"`
+	UserRole     string  `json:"user_role"`
+	MonthlyQuota float64 `json:"monthly_quota"`
+	UsedDays     float64 `json:"used_days"`
+	PendingDays  float64 `json:"pending_days"`
+	LeftDays     float64 `json:"left_days"`
+	ExtraDays    float64 `json:"extra_days"`
+}
+
 type leaveListBody struct {
 	Body struct {
-		Role              string            `json:"role"`
-		PendingCount      int               `json:"pending_count"`
-		ApprovedCount     int               `json:"approved_count"`
-		RejectedCount     int               `json:"rejected_count"`
-		TotalApprovedDays float64           `json:"total_approved_days"`
-		Leaves            []leaveRequestDTO `json:"leaves"`
+		Role              string                 `json:"role"`
+		MonthlyQuota      float64                `json:"monthly_quota"`
+		CurrentMonth      string                 `json:"current_month"`
+		MyUsedDays        float64                `json:"my_used_days"`
+		MyPendingDays     float64                `json:"my_pending_days"`
+		MyLeftDays        float64                `json:"my_left_days"`
+		PendingCount      int                    `json:"pending_count"`
+		ApprovedCount     int                    `json:"approved_count"`
+		RejectedCount     int                    `json:"rejected_count"`
+		TotalApprovedDays float64                `json:"total_approved_days"`
+		OnLeaveToday      []leaveTodayDTO        `json:"on_leave_today"`
+		StaffBalances     []staffLeaveBalanceDTO `json:"staff_balances"`
+		Leaves            []leaveRequestDTO      `json:"leaves"`
 	}
 }
 
@@ -222,7 +253,33 @@ func toLeaveDTO(req *leaveRequestRow, viewer *user.User, users map[int64]*user.U
 	}
 }
 
-func listLeaves(ctx context.Context, _ *struct{}) (*leaveListBody, error) {
+func leaveDaysInMonth(r *leaveRequestRow, monthPrefix string) float64 {
+	if len(monthPrefix) != 7 {
+		return 0
+	}
+	if r.LeaveType == leaveTypeHalfDay {
+		if strings.HasPrefix(r.FromDate, monthPrefix) {
+			return 0.5
+		}
+		return 0
+	}
+	f, err1 := time.Parse("2006-01-02", r.FromDate)
+	t, err2 := time.Parse("2006-01-02", r.ToDate)
+	if err1 != nil || err2 != nil || t.Before(f) {
+		return 0
+	}
+	count := 0.0
+	for d := f; !d.After(t); d = d.AddDate(0, 0, 1) {
+		if d.Format("2006-01") == monthPrefix {
+			count += 1.0
+		}
+	}
+	return count
+}
+
+func listLeaves(ctx context.Context, in *struct {
+	Month string `query:"month" doc:"Optional YYYY-MM month for balance calculations"`
+}) (*leaveListBody, error) {
 	a, err := authFromCtx(ctx)
 	if err != nil {
 		return nil, err
@@ -253,18 +310,150 @@ func listLeaves(ctx context.Context, _ *struct{}) (*leaveListBody, error) {
 	}
 	_ = s.Commit()
 
+	now := time.Now()
+	todayISO := now.Format("2006-01-02")
+	activeMonth := strings.TrimSpace(in.Month)
+	if len(activeMonth) != 7 {
+		activeMonth = now.Format("2006-01")
+	}
+
+	// Calculate running monthly usage chronologically to flag over-limit requests (>2 days/month).
+	chronological := make([]*leaveRequestRow, len(rows))
+	copy(chronological, rows)
+	sort.Slice(chronological, func(i, j int) bool {
+		if chronological[i].CreatedAt != chronological[j].CreatedAt {
+			return chronological[i].CreatedAt < chronological[j].CreatedAt
+		}
+		return chronological[i].ID < chronological[j].ID
+	})
+	overLimitByID := make(map[int64]bool)
+	// Clean per-user-month accumulator using int64 key + month string.
+	type umKey struct {
+		uid   int64
+		month string
+	}
+	runningMap := make(map[umKey]float64)
+	for _, r := range chronological {
+		if r.Status == leaveStatusRejected || len(r.FromDate) < 7 {
+			continue
+		}
+		// Check each month spanned by this request.
+		f, err1 := time.Parse("2006-01-02", r.FromDate)
+		t, err2 := time.Parse("2006-01-02", r.ToDate)
+		if err1 != nil || err2 != nil || t.Before(f) {
+			continue
+		}
+		seenMonths := make(map[string]bool)
+		for d := f; !d.After(t); d = d.AddDate(0, 0, 1) {
+			mk := d.Format("2006-01")
+			if seenMonths[mk] {
+				continue
+			}
+			seenMonths[mk] = true
+			days := leaveDaysInMonth(r, mk)
+			key := umKey{uid: r.UserID, month: mk}
+			runningMap[key] += days
+			if runningMap[key] > monthlyLeaveQuota {
+				overLimitByID[r.ID] = true
+			}
+		}
+	}
+
+	// Accumulate approved/pending days for activeMonth per user.
+	usedInMonth := make(map[int64]float64)
+	pendingInMonth := make(map[int64]float64)
+	onLeaveToday := []leaveTodayDTO{}
+	seenToday := make(map[int64]bool)
+
+	for _, r := range rows {
+		if r.Status == leaveStatusApproved && r.FromDate <= todayISO && r.ToDate >= todayISO {
+			if !seenToday[r.UserID] {
+				seenToday[r.UserID] = true
+				u := users[r.UserID]
+				role := user.RoleStaff
+				if u != nil && u.Role != "" {
+					role = u.Role
+				}
+				onLeaveToday = append(onLeaveToday, leaveTodayDTO{
+					UserID:    r.UserID,
+					UserName:  displayUserName(u),
+					UserRole:  role,
+					LeaveType: r.LeaveType,
+					FromDate:  r.FromDate,
+					ToDate:    r.ToDate,
+				})
+			}
+		}
+		days := leaveDaysInMonth(r, activeMonth)
+		if days <= 0 {
+			continue
+		}
+		if r.Status == leaveStatusApproved {
+			usedInMonth[r.UserID] += days
+		} else if r.Status == leaveStatusPending {
+			pendingInMonth[r.UserID] += days
+		}
+	}
+	sort.Slice(onLeaveToday, func(i, j int) bool {
+		return strings.ToLower(onLeaveToday[i].UserName) < strings.ToLower(onLeaveToday[j].UserName)
+	})
+
 	out := &leaveListBody{}
 	out.Body.Role = dbUser.Role
 	if out.Body.Role == "" {
 		out.Body.Role = user.RoleStaff
 	}
+	out.Body.MonthlyQuota = monthlyLeaveQuota
+	out.Body.CurrentMonth = activeMonth
+	out.Body.MyUsedDays = usedInMonth[dbUser.ID]
+	out.Body.MyPendingDays = pendingInMonth[dbUser.ID]
+	if left := monthlyLeaveQuota - out.Body.MyUsedDays; left > 0 {
+		out.Body.MyLeftDays = left
+	}
+	out.Body.OnLeaveToday = onLeaveToday
+	out.Body.StaffBalances = []staffLeaveBalanceDTO{}
 	out.Body.Leaves = []leaveRequestDTO{}
+
+	// Owner / Admin sees remaining monthly leaves for every Employee and Manager.
+	if dbUser.IsOwnerAdmin() {
+		for _, u := range users {
+			role := u.Role
+			if role == "" {
+				role = user.RoleStaff
+			}
+			if role == user.RoleOwnerAdmin {
+				continue
+			}
+			used := usedInMonth[u.ID]
+			pend := pendingInMonth[u.ID]
+			left := monthlyLeaveQuota - used
+			extra := 0.0
+			if left < 0 {
+				extra = -left
+				left = 0
+			}
+			out.Body.StaffBalances = append(out.Body.StaffBalances, staffLeaveBalanceDTO{
+				UserID:       u.ID,
+				UserName:     displayUserName(u),
+				UserRole:     role,
+				MonthlyQuota: monthlyLeaveQuota,
+				UsedDays:     used,
+				PendingDays:  pend,
+				LeftDays:     left,
+				ExtraDays:    extra,
+			})
+		}
+		sort.Slice(out.Body.StaffBalances, func(i, j int) bool {
+			return strings.ToLower(out.Body.StaffBalances[i].UserName) < strings.ToLower(out.Body.StaffBalances[j].UserName)
+		})
+	}
 
 	for _, r := range rows {
 		if !canUserSeeLeave(dbUser, r, users) {
 			continue
 		}
 		dto := toLeaveDTO(r, dbUser, users)
+		dto.OverLimit = overLimitByID[r.ID]
 		out.Body.Leaves = append(out.Body.Leaves, dto)
 		switch r.Status {
 		case leaveStatusPending:
