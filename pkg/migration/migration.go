@@ -78,6 +78,14 @@ func initMigration(x *xorm.Engine) *xormigrate.Xormigrate {
 // Migrate runs all migrations
 func Migrate(x *xorm.Engine) {
 	log.Info("Running migrations…")
+	if x == nil {
+		var dbErr error
+		x, dbErr = db.CreateDBEngine()
+		if dbErr != nil {
+			log.Fatalf("Could not connect to db: %v", dbErr.Error())
+			return
+		}
+	}
 	m := initMigration(x)
 	err := m.Migrate()
 	if err != nil {
